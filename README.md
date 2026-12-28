@@ -1,21 +1,20 @@
 # Ani-Proxy
 
-A Bash wrapper around [`ani-cli`](https://github.com/pystardust/ani-cli) that routes AllAnime API requests through an HTTP or SOCKS proxy while leaving media streams direct.
+A standalone terminal anime client with built-in HTTP/SOCKS proxy support — no `ani-cli` dependency required.
 
 ## Features
 
-- **Selective proxying:** Only requests to `allanime.day` are routed through the proxy; video streams go direct.
-- **Custom proxy support:** Pass `--proxy <url>` or set `ANI_PROXY` (supports `http://`, `https://`, `socks5://`, `socks5h://`, or bare `host:port`).
-- **XDG cache:** Caches the last working proxy in `${XDG_CACHE_HOME:-$HOME/.cache}/ani-proxy/proxy.cache`.
-- **Safe cleanup:** Uses `EXIT`/`INT`/`TERM` traps so temporary wrapper directories and background probe jobs are always cleaned up.
-- **Clean argument passthrough:** All unknown flags (including `-h`/`--help`) are forwarded directly to `ani-cli`.
+- **Completely standalone:** Searches AllAnime, lists episodes, resolves streams (including `tobeparsed` AES-GCM payloads and provider URL decoding), and launches `mpv` (or `vlc`) directly.
+- **Selective proxying:** Routes AllAnime API requests through a proxy while playing video streams directly.
+- **Flexible proxy modes:** Use automatic proxy discovery/caching, `--proxy <url>` / `ANI_PROXY` (`http://`, `https://`, `socks5://`, `socks5h://`), or `--direct`.
+- **Interactive controls:** `fzf` picker (with a built-in numbered menu fallback), sub/dub toggle, quality selection, next/prev/replay controls, and XDG watch history (`-c` / `--continue`).
 
 ## Requirements
 
-- `bash`
+- `python3` (with `cryptography` for encrypted `tobeparsed` responses)
 - `curl`
-- `ani-cli`
-- GNU `sed`
+- `mpv` (or another player via `--player`)
+- `fzf` (optional; falls back to a numbered prompt)
 
 ## Installation
 
@@ -31,33 +30,37 @@ Or install to a custom prefix (e.g. `/usr/local`):
 sudo make install PREFIX=/usr/local
 ```
 
-Uninstall:
+Run tests:
 
 ```bash
-make uninstall
+make test
 ```
 
 ## Usage
 
 ```bash
-# Run ani-cli with automatic proxy discovery/caching
+# Search interactively
 ani-proxy
 
-# Forward any ani-cli arguments as usual
-ani-proxy -q 1080p "one piece"
+# Search directly, pick quality or episode
+ani-proxy "one piece"
+ani-proxy -q 720 -e 1 "frieren"
+ani-proxy -d "cowboy bebop"
 
-# Use a custom proxy (HTTP or SOCKS5)
-ani-proxy --proxy socks5h://127.0.0.1:9050
+# Resume from watch history
+ani-proxy -c
+
+# Use a custom proxy or connect directly
+ani-proxy --proxy socks5h://127.0.0.1:9050 "naruto"
 ANI_PROXY=http://127.0.0.1:8080 ani-proxy
+ani-proxy --direct "bleach"
 
-# Refresh or bypass the cached proxy
+# Cache & history controls
 ani-proxy --refresh
 ani-proxy --no-cache
 ani-proxy --clear-cache
+ani-proxy --delete-history
 
-# Keep allowAdult:false instead of enabling adult results
-ani-proxy --no-adult
-
-# Show ani-proxy help (regular -h/--help goes to ani-cli)
-ani-proxy --proxy-help
+# Print the resolved stream URL without launching a player
+ani-proxy --url -e 1 "frieren"
 ```

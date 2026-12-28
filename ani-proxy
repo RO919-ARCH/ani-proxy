@@ -1,301 +1,853 @@
-#!/usr/bin/env bash
-set -uo pipefail
+#!/usr/bin/env python3
+"""ani-proxy: Standalone terminal anime client with built-in proxy support."""
 
-# XDG-compliant cache location
-CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ani-proxy"
-CACHE_FILE="$CACHE_DIR/proxy.cache"
+from __future__ import annotations
 
-# Runtime state (cleaned up on EXIT/INT/TERM)
-TMP_BIN_DIR=""
-PROBE_TMP_DIR=""
-PROBE_PIDS=()
-RESOLVED_PROXY=""
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+from typing import Any
 
-# Options
-CUSTOM_PROXY="${ANI_PROXY:-}"
-USE_CACHE=1
-REFRESH_CACHE=0
-CLEAR_CACHE=0
-ALLOW_ADULT=1
-ANI_CLI_ARGS=()
+ALLANIME_API = "https://api.allanime.day/api"
+ALLANIME_BASE = "https://allanime.day"
+ALLANIME_REFERER = "https://allmanga.to"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) "
+    "Gecko/20100101 Firefox/150.0"
+)
 
-usage() {
-    cat <<'EOF'
-Usage: ani-proxy [ani-proxy options] [ani-cli options...]
-
-Wrapper around ani-cli that routes AllAnime API requests through an HTTP/SOCKS proxy.
-
-ani-proxy options:
-  --proxy <url>     Use a specific proxy (e.g. http://host:port, socks5h://127.0.0.1:9050)
-                    Can also be set via the ANI_PROXY environment variable.
-  --refresh         Ignore any cached proxy and fetch a fresh one.
-  --no-cache        Do not read from or write to the proxy cache.
-  --clear-cache     Delete the cached proxy and exit.
-  --no-adult        Keep allowAdult:false instead of enabling adult results.
-  --proxy-help      Show this help message and exit (-h/--help is forwarded to ani-cli).
-  --                Stop parsing ani-proxy options; pass remaining args to ani-cli.
-
-All other flags and arguments are passed directly to ani-cli.
-EOF
+SEARCH_QUERY = """
+query ($search: SearchInput, $limit: Int, $page: Int, $translationType: VaildTranslationTypeEnumType, $countryOrigin: VaildCountryOriginEnumType) {
+  shows(
+    search: $search
+    limit: $limit
+    page: $page
+    translationType: $translationType
+    countryOrigin: $countryOrigin
+  ) {
+    edges {
+      _id
+      name
+      availableEpisodes
+    }
+  }
 }
+""".strip()
 
-cleanup() {
-    if [ "${#PROBE_PIDS[@]}" -gt 0 ]; then
-        kill "${PROBE_PIDS[@]}" 2>/dev/null || true
-        wait "${PROBE_PIDS[@]}" 2>/dev/null || true
-    fi
-    if [ -n "$PROBE_TMP_DIR" ] && [ -d "$PROBE_TMP_DIR" ]; then
-        rm -rf "$PROBE_TMP_DIR"
-    fi
-    if [ -n "$TMP_BIN_DIR" ] && [ -d "$TMP_BIN_DIR" ]; then
-        rm -rf "$TMP_BIN_DIR"
-    fi
+EPISODES_QUERY = """
+query ($showId: String!) {
+  show(_id: $showId) {
+    _id
+    availableEpisodesDetail
+  }
 }
+""".strip()
 
-trap cleanup EXIT INT TERM
-
-normalize_proxy_url() {
-    local raw="$1"
-    case "$raw" in
-        *://*)
-            printf '%s\n' "$raw"
-            ;;
-        *)
-            printf 'http://%s\n' "$raw"
-            ;;
-    esac
+EPISODE_SOURCES_QUERY = """
+query ($showId: String!, $translationType: VaildTranslationTypeEnumType!, $episodeString: String!) {
+  episode(
+    showId: $showId
+    translationType: $translationType
+    episodeString: $episodeString
+  ) {
+    episodeString
+    sourceUrls
+  }
 }
+""".strip()
 
-parse_args() {
-    while [ "$#" -gt 0 ]; do
-        case "$1" in
-            --proxy)
-                if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-                    echo "Error: --proxy requires a value." >&2
-                    exit 2
-                fi
-                CUSTOM_PROXY="$2"
-                shift 2
-                ;;
-            --proxy=*)
-                CUSTOM_PROXY="${1#--proxy=}"
-                if [ -z "$CUSTOM_PROXY" ]; then
-                    echo "Error: --proxy requires a value." >&2
-                    exit 2
-                fi
-                shift
-                ;;
-            --refresh)
-                REFRESH_CACHE=1
-                shift
-                ;;
-            --no-cache)
-                USE_CACHE=0
-                shift
-                ;;
-            --clear-cache)
-                CLEAR_CACHE=1
-                shift
-                ;;
-            --no-adult)
-                ALLOW_ADULT=0
-                shift
-                ;;
-            --proxy-help)
-                usage
-                exit 0
-                ;;
-            --)
-                shift
-                ANI_CLI_ARGS+=("$@")
-                break
-                ;;
-            *)
-                ANI_CLI_ARGS+=("$1")
-                shift
-                ;;
-        esac
-    done
-}
+# Known key seeds for AllAnime's AES-256-GCM "tobeparsed" response wrapper
+TOBEPARSED_KEY_SEEDS = (
+    "simtVuagFbGR2K7P",
+    "opbbna",
+)
 
-test_proxy() {
-    local curl_bin="$1"
-    local proxy_url="$2"
-    local timeout="$3"
-    local res
 
-    res=$("$curl_bin" --max-time "$timeout" -x "$proxy_url" -s \
-        -e "https://youtu-chan.com" \
-        -H "Content-Type: application/json" \
-        -X POST "https://api.allanime.day/api" \
-        --data '{"variables":{"showId":"ReooPAxPMsHM4KPMY","translationType":"sub","episodeString":"1"},"query":"query ($showId: String!, $translationType: VaildTranslationTypeEnumType!, $episodeString: String!) { episode( showId: $showId translationType: $translationType episodeString: $episodeString ) { episodeString sourceUrls }}"}' \
-        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0" \
-        2>/dev/null || true)
+def xdg_cache_file() -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "ani-proxy" / "proxy.cache"
 
-    printf '%s' "$res" | grep -qE '("tobeparsed"|"data")'
-}
 
-get_working_proxy() {
-    local curl_bin="$1"
-    local cached_proxy=""
-    local normalized=""
-    RESOLVED_PROXY=""
+def xdg_history_file() -> Path:
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return base / "ani-proxy" / "history.json"
 
-    # Check if cached proxy is still working
-    if [ "$USE_CACHE" -eq 1 ] && [ "$REFRESH_CACHE" -eq 0 ] && [ -f "$CACHE_FILE" ]; then
-        IFS= read -r cached_proxy < "$CACHE_FILE" || true
-        if [ -n "$cached_proxy" ]; then
-            normalized=$(normalize_proxy_url "$cached_proxy")
-            if test_proxy "$curl_bin" "$normalized" 3; then
-                RESOLVED_PROXY="$normalized"
-                return 0
-            fi
-        fi
-    fi
 
-    # Fetch candidate proxy list
-    local proxies
-    proxies=$(
-        {
-            "$curl_bin" -s --max-time 8 "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=2000&country=all&ssl=yes&anonymity=all" | tr -d '\r' | head -n 50
-            "$curl_bin" -s --max-time 8 "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/http.txt" | tr -d '\r' | head -n 80
-        } | grep -E '^[0-9a-zA-Z.:-]+$' | sort -u
-    )
+def normalize_proxy_url(raw: str) -> str:
+    raw = raw.strip()
+    if "://" in raw:
+        return raw
+    return f"http://{raw}"
 
-    if [ -z "$proxies" ]; then
-        return 1
-    fi
 
-    PROBE_TMP_DIR=$(mktemp -d -t ani-proxy-probe-XXXXXX)
-    PROBE_PIDS=()
+def decode_provider_url(encoded: str) -> str:
+    """Decode AllAnime's '--' prefixed XOR-0x38 hex-encoded source URLs."""
+    if not encoded.startswith("--"):
+        return encoded
+    hex_part = encoded[2:]
+    try:
+        raw = bytes.fromhex(hex_part)
+    except ValueError:
+        return encoded
+    decoded = bytes(b ^ 0x38 for b in raw).decode("utf-8", errors="ignore")
+    if decoded.startswith("/clock") and not decoded.startswith("/clock.json"):
+        decoded = decoded.replace("/clock", "/clock.json", 1)
+    elif "/apivtwo/clock?" in decoded:
+        decoded = decoded.replace("/apivtwo/clock?", "/apivtwo/clock.json?", 1)
+    if decoded.startswith("/"):
+        return f"{ALLANIME_BASE}{decoded}"
+    return decoded
 
-    # Launch parallel checks
-    local candidate
-    while IFS= read -r candidate; do
-        [ -z "$candidate" ] && continue
+
+def decrypt_tobeparsed(payload_b64: str) -> dict[str, Any]:
+    """Decrypt AllAnime's AES-256-GCM 'tobeparsed' payload."""
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as exc:
+        raise RuntimeError(
+            "API returned an encrypted 'tobeparsed' response, which requires the "
+            "Python 'cryptography' package."
+        ) from exc
+
+    raw = base64.b64decode(payload_b64)
+    if len(raw) < 29:
+        raise RuntimeError("Encrypted 'tobeparsed' payload is too short.")
+    iv = raw[:12]
+    ciphertext_and_tag = raw[12:]
+
+    last_err: Exception | None = None
+    for seed in TOBEPARSED_KEY_SEEDS:
+        key = hashlib.sha256(seed.encode("utf-8")).digest()
+        try:
+            plaintext = AESGCM(key).decrypt(iv, ciphertext_and_tag, None)
+            return json.loads(plaintext.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+    raise RuntimeError(f"Failed to decrypt 'tobeparsed' payload: {last_err}")
+
+
+def unwrap_api_response(raw_text: str) -> dict[str, Any]:
+    """Parse a GraphQL response, transparently decrypting 'tobeparsed' if present."""
+    data = json.loads(raw_text)
+    if isinstance(data, dict) and "tobeparsed" in data and isinstance(data["tobeparsed"], str):
+        return decrypt_tobeparsed(data["tobeparsed"])
+    if isinstance(data, dict):
+        return data
+    raise RuntimeError("Unexpected JSON response from AllAnime API.")
+
+
+def episode_sort_key(ep: str) -> tuple[int, float, str]:
+    try:
+        return (0, float(ep), ep)
+    except ValueError:
+        return (1, 0.0, ep)
+
+
+def resolution_score(label: str, url: str) -> int:
+    for text in (label, url):
+        m = re.search(r"(\d{3,4})p?", text, re.IGNORECASE)
+        if m:
+            val = int(m.group(1))
+            if 144 <= val <= 4320:
+                return val
+    return 0
+
+
+def select_stream(streams: list[dict[str, str]], quality: str) -> dict[str, str] | None:
+    if not streams:
+        return None
+    q = quality.strip().lower().rstrip("p")
+    scored = [(resolution_score(s.get("resolution", ""), s["url"]), idx, s) for idx, s in enumerate(streams)]
+
+    if q == "worst":
+        non_zero = [item for item in scored if item[0] > 0]
+        pool = non_zero if non_zero else scored
+        return min(pool, key=lambda item: (item[0], item[1]))[2]
+
+    if q.isdigit():
+        target = int(q)
+        exact = [item for item in scored if item[0] == target]
+        if exact:
+            return exact[0][2]
+        non_zero = [item for item in scored if item[0] > 0]
+        if non_zero:
+            return min(non_zero, key=lambda item: (abs(item[0] - target), -item[0], item[1]))[2]
+
+    # Default: best
+    return max(scored, key=lambda item: (item[0], -item[1]))[2]
+
+
+class CurlClient:
+    """Thin wrapper around the system curl binary for HTTP/SOCKS proxy support."""
+
+    def __init__(self, curl_bin: str, proxy_url: str | None = None):
+        self.curl_bin = curl_bin
+        self.proxy_url = proxy_url
+
+    def request(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        json_body: dict[str, Any] | None = None,
+        referer: str | None = None,
+        timeout: int = 15,
+        use_proxy: bool = True,
+        proxy_override: str | None = None,
+    ) -> str:
+        cmd = [
+            self.curl_bin,
+            "-sS",
+            "--max-time",
+            str(timeout),
+            "-A",
+            USER_AGENT,
+        ]
+        proxy = proxy_override if proxy_override is not None else (self.proxy_url if use_proxy else None)
+        if proxy:
+            cmd.extend(["-x", proxy])
+        if referer:
+            cmd.extend(["-e", referer])
+        if method != "GET":
+            cmd.extend(["-X", method])
+        if json_body is not None:
+            cmd.extend(["-H", "Content-Type: application/json", "--data", json.dumps(json_body)])
+        cmd.append(url)
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"curl exited with code {proc.returncode}")
+        return proc.stdout
+
+    def graphql(
+        self,
+        query: str,
+        variables: dict[str, Any],
+        *,
+        timeout: int = 15,
+        proxy_override: str | None = None,
+    ) -> dict[str, Any]:
+        raw = self.request(
+            ALLANIME_API,
+            method="POST",
+            json_body={"variables": variables, "query": query},
+            referer=ALLANIME_REFERER,
+            timeout=timeout,
+            use_proxy=True,
+            proxy_override=proxy_override,
+        )
+        return unwrap_api_response(raw)
+
+
+def test_proxy(curl_bin: str, proxy_url: str, timeout: int = 4) -> bool:
+    client = CurlClient(curl_bin, proxy_url=proxy_url)
+    try:
+        raw = client.request(
+            ALLANIME_API,
+            method="POST",
+            json_body={
+                "variables": {
+                    "showId": "ReooPAxPMsHM4KPMY",
+                    "translationType": "sub",
+                    "episodeString": "1",
+                },
+                "query": EPISODE_SOURCES_QUERY,
+            },
+            referer=ALLANIME_REFERER,
+            timeout=timeout,
+            use_proxy=True,
+        )
+        return '"tobeparsed"' in raw or '"data"' in raw
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def fetch_candidate_proxies(curl_bin: str) -> list[str]:
+    client = CurlClient(curl_bin, proxy_url=None)
+    sources = [
         (
-            candidate_url=$(normalize_proxy_url "$candidate")
-            if test_proxy "$curl_bin" "$candidate_url" 4; then
-                if [ ! -s "$PROBE_TMP_DIR/found" ]; then
-                    printf '%s\n' "$candidate_url" > "$PROBE_TMP_DIR/found"
-                fi
-            fi
-        ) &
-        PROBE_PIDS+=("$!")
-    done <<< "$proxies"
+            "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http"
+            "&timeout=2000&country=all&ssl=yes&anonymity=all",
+            50,
+        ),
+        (
+            "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/http.txt",
+            80,
+        ),
+    ]
+    candidates: set[str] = set()
+    pattern = re.compile(r"^[0-9a-zA-Z.:-]+$")
+    for url, limit in sources:
+        try:
+            text = client.request(url, timeout=8, use_proxy=False)
+        except Exception:  # noqa: BLE001
+            continue
+        count = 0
+        for line in text.splitlines():
+            item = line.strip()
+            if item and pattern.match(item):
+                candidates.add(normalize_proxy_url(item))
+                count += 1
+                if count >= limit:
+                    break
+    return sorted(candidates)
 
-    local working_proxy=""
-    local i
-    for i in $(seq 1 45); do
-        if [ -s "$PROBE_TMP_DIR/found" ]; then
-            IFS= read -r working_proxy < "$PROBE_TMP_DIR/found" || true
-            break
-        fi
-        sleep 0.1
-    done
 
-    # Terminate remaining background jobs
-    if [ "${#PROBE_PIDS[@]}" -gt 0 ]; then
-        kill "${PROBE_PIDS[@]}" 2>/dev/null || true
-        wait "${PROBE_PIDS[@]}" 2>/dev/null || true
-        PROBE_PIDS=()
-    fi
-    rm -rf "$PROBE_TMP_DIR"
-    PROBE_TMP_DIR=""
+def resolve_proxy(
+    curl_bin: str,
+    *,
+    custom_proxy: str | None,
+    direct: bool,
+    use_cache: bool,
+    refresh: bool,
+) -> str | None:
+    if direct:
+        return None
+    if custom_proxy:
+        proxy_url = normalize_proxy_url(custom_proxy)
+        print(f"Using custom proxy: {proxy_url}", file=sys.stderr)
+        return proxy_url
 
-    if [ -n "$working_proxy" ]; then
-        if [ "$USE_CACHE" -eq 1 ]; then
-            mkdir -p "$CACHE_DIR"
-            printf '%s\n' "$working_proxy" > "$CACHE_FILE"
-        fi
-        RESOLVED_PROXY="$working_proxy"
+    cache_file = xdg_cache_file()
+    if use_cache and not refresh and cache_file.is_file():
+        cached = cache_file.read_text(encoding="utf-8").strip()
+        if cached:
+            normalized = normalize_proxy_url(cached)
+            if test_proxy(curl_bin, normalized, timeout=3):
+                print(f"Using cached proxy: {normalized}", file=sys.stderr)
+                return normalized
+
+    print("Finding a working proxy...", file=sys.stderr)
+    candidates = fetch_candidate_proxies(curl_bin)
+    if not candidates:
+        raise RuntimeError(
+            "Could not fetch proxy lists. Try --proxy <url>, --direct, or check your connection."
+        )
+
+    found_event = threading.Event()
+    working: list[str] = []
+
+    def probe(candidate: str) -> str | None:
+        if found_event.is_set():
+            return None
+        if test_proxy(curl_bin, candidate, timeout=4):
+            found_event.set()
+            return candidate
+        return None
+
+    with ThreadPoolExecutor(max_workers=24) as pool:
+        futures = [pool.submit(probe, c) for c in candidates]
+        for fut in as_completed(futures):
+            result = fut.result()
+            if result:
+                working.append(result)
+                for other in futures:
+                    other.cancel()
+                break
+
+    if not working:
+        raise RuntimeError(
+            "No working proxy found. Try --refresh, --proxy <url>, or --direct."
+        )
+
+    proxy_url = working[0]
+    if use_cache:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(f"{proxy_url}\n", encoding="utf-8")
+    print(f"Using proxy: {proxy_url}", file=sys.stderr)
+    return proxy_url
+
+
+class AllAnimeClient:
+    def __init__(self, curl: CurlClient, *, allow_adult: bool = True):
+        self.curl = curl
+        self.allow_adult = allow_adult
+
+    def search(self, query: str, translation_type: str = "sub") -> list[dict[str, Any]]:
+        payload = self.curl.graphql(
+            SEARCH_QUERY,
+            {
+                "search": {
+                    "allowAdult": self.allow_adult,
+                    "allowUnknown": False,
+                    "query": query.lower(),
+                },
+                "limit": 40,
+                "page": 1,
+                "translationType": translation_type,
+                "countryOrigin": "ALL",
+            },
+        )
+        edges = payload.get("data", {}).get("shows", {}).get("edges") or []
+        results: list[dict[str, Any]] = []
+        for edge in edges:
+            avail = (edge.get("availableEpisodes") or {}).get(translation_type, 0)
+            if avail and int(avail) > 0:
+                results.append(
+                    {
+                        "id": edge["_id"],
+                        "name": edge["name"],
+                        "episodes": int(avail),
+                    }
+                )
+        return results
+
+    def list_episodes(self, show_id: str, translation_type: str = "sub") -> list[str]:
+        payload = self.curl.graphql(EPISODES_QUERY, {"showId": show_id})
+        detail = (
+            payload.get("data", {})
+            .get("show", {})
+            .get("availableEpisodesDetail", {})
+            .get(translation_type)
+            or []
+        )
+        return sorted((str(ep) for ep in detail), key=episode_sort_key)
+
+    def get_streams(
+        self,
+        show_id: str,
+        episode: str,
+        translation_type: str = "sub",
+    ) -> list[dict[str, str]]:
+        payload = self.curl.graphql(
+            EPISODE_SOURCES_QUERY,
+            {
+                "showId": show_id,
+                "translationType": translation_type,
+                "episodeString": str(episode),
+            },
+        )
+        source_urls = (
+            payload.get("data", {}).get("episode", {}).get("sourceUrls") or []
+        )
+        streams: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        for src in source_urls:
+            raw_url = src.get("sourceUrl") or ""
+            if not raw_url:
+                continue
+            source_name = src.get("sourceName") or "unknown"
+            decoded = decode_provider_url(raw_url)
+
+            if "clock.json" in decoded:
+                try:
+                    raw = self.curl.request(
+                        decoded,
+                        referer=ALLANIME_REFERER,
+                        timeout=12,
+                        use_proxy=True,
+                    )
+                    clock_data = json.loads(raw)
+                except Exception:  # noqa: BLE001
+                    continue
+                for link in clock_data.get("links") or []:
+                    media_url = link.get("link") or ""
+                    if not media_url or media_url in seen:
+                        continue
+                    seen.add(media_url)
+                    streams.append(
+                        {
+                            "url": media_url,
+                            "resolution": str(link.get("resolutionStr") or ""),
+                            "referer": (link.get("headers") or {}).get("Referer") or ALLANIME_REFERER,
+                            "source": source_name,
+                        }
+                    )
+            elif decoded.startswith("http") and any(
+                ext in decoded.lower() for ext in (".m3u8", ".mp4", "wixmp", "sharepoint", "repackager")
+            ):
+                if decoded not in seen:
+                    seen.add(decoded)
+                    streams.append(
+                        {
+                            "url": decoded,
+                            "resolution": "",
+                            "referer": ALLANIME_REFERER,
+                            "source": source_name,
+                        }
+                    )
+
+        return streams
+
+
+def load_history() -> list[dict[str, Any]]:
+    path = xdg_history_file()
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def save_history_entry(
+    show_id: str,
+    show_name: str,
+    episode: str,
+    translation_type: str,
+) -> None:
+    history = [h for h in load_history() if not (h.get("id") == show_id and h.get("mode") == translation_type)]
+    history.insert(
+        0,
+        {
+            "id": show_id,
+            "name": show_name,
+            "episode": str(episode),
+            "mode": translation_type,
+        },
+    )
+    path = xdg_history_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(history[:50], indent=2) + "\n", encoding="utf-8")
+
+
+def pick_option(items: list[str], prompt: str) -> int | None:
+    """Select an item index using fzf if available, falling back to a numbered prompt."""
+    if not items:
+        return None
+    if len(items) == 1:
         return 0
-    fi
 
-    return 1
-}
+    fzf_bin = shutil.which("fzf")
+    if fzf_bin and sys.stdin.isatty():
+        numbered = "\n".join(f"{idx}\t{label}" for idx, label in enumerate(items))
+        proc = subprocess.run(
+            [
+                fzf_bin,
+                "--reverse",
+                "--height=50%",
+                "--with-nth=2..",
+                "--delimiter=\t",
+                f"--prompt={prompt}: ",
+            ],
+            input=numbered,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        return int(proc.stdout.split("\t", 1)[0])
 
-main() {
-    parse_args "$@"
+    print(f"\n{prompt}:")
+    for idx, label in enumerate(items, start=1):
+        print(f"  {idx}) {label}")
+    try:
+        choice = input("Select number (or q to cancel): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not choice or choice.lower() == "q":
+        return None
+    if choice.isdigit():
+        num = int(choice) - 1
+        if 0 <= num < len(items):
+            return num
+    return None
 
-    if [ "$CLEAR_CACHE" -eq 1 ]; then
-        rm -f "$CACHE_FILE"
-        echo "Cleared proxy cache: $CACHE_FILE"
-        exit 0
-    fi
 
-    local real_curl
-    real_curl=$(command -v curl || true)
-    if [ -z "$real_curl" ]; then
-        echo "Error: curl is required but was not found in PATH." >&2
-        exit 1
-    fi
+def launch_player(
+    player: str,
+    url: str,
+    *,
+    title: str,
+    referer: str | None = None,
+) -> int:
+    player_bin = shutil.which(player)
+    if not player_bin:
+        raise RuntimeError(f"Player '{player}' was not found in PATH.")
 
-    if ! command -v ani-cli >/dev/null 2>&1; then
-        echo "Error: ani-cli is required but was not found in PATH." >&2
-        exit 1
-    fi
+    name = Path(player_bin).name.lower()
+    if name == "mpv":
+        cmd = [player_bin, f"--force-media-title={title}"]
+        if referer:
+            cmd.append(f"--referrer={referer}")
+        cmd.append(url)
+    elif name == "vlc":
+        cmd = [player_bin, f"--meta-title={title}"]
+        if referer:
+            cmd.append(f"--http-referrer={referer}")
+        cmd.append(url)
+    else:
+        cmd = [player_bin, url]
 
-    local proxy_url=""
-    if [ -n "$CUSTOM_PROXY" ]; then
-        proxy_url=$(normalize_proxy_url "$CUSTOM_PROXY")
-        echo "Using custom proxy: $proxy_url"
-    else
-        echo "Finding a working proxy..."
-        if ! get_working_proxy "$real_curl"; then
-            echo "Error: No working proxy found. Try --refresh, --proxy <url>, or check your internet connection." >&2
-            exit 1
-        fi
-        proxy_url="$RESOLVED_PROXY"
-        echo "Using proxy: $proxy_url"
-    fi
+    proc = subprocess.run(cmd, check=False)
+    return proc.returncode
 
-    # Create a temporary directory for our curl wrapper
-    TMP_BIN_DIR=$(mktemp -d -t ani-proxy-XXXXXX)
 
-    cat <<'EOF' > "$TMP_BIN_DIR/curl"
-#!/usr/bin/env bash
-set -uo pipefail
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ani-proxy",
+        description="Standalone terminal anime client with built-in HTTP/SOCKS proxy support.",
+    )
+    parser.add_argument("query", nargs="*", help="Anime title to search for")
+    parser.add_argument("-d", "--dub", action="store_true", help="Watch dubbed instead of subbed")
+    parser.add_argument(
+        "-q",
+        "--quality",
+        default="best",
+        help="Preferred quality: best, worst, 1080, 720, 480, 360 (default: best)",
+    )
+    parser.add_argument("-e", "--episode", help="Start directly at a specific episode number")
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_watching",
+        action="store_true",
+        help="Continue watching from history",
+    )
+    parser.add_argument(
+        "--delete-history",
+        action="store_true",
+        help="Delete watch history and exit",
+    )
+    parser.add_argument(
+        "--proxy",
+        default=os.environ.get("ANI_PROXY"),
+        help="Custom proxy URL (e.g. http://host:port, socks5h://127.0.0.1:9050)",
+    )
+    parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="Connect directly to AllAnime without using a proxy",
+    )
+    parser.add_argument("--refresh", action="store_true", help="Ignore cached proxy and find a fresh one")
+    parser.add_argument("--no-cache", action="store_true", help="Do not read or write the proxy cache")
+    parser.add_argument("--clear-cache", action="store_true", help="Delete cached proxy and exit")
+    parser.add_argument(
+        "--no-adult",
+        action="store_true",
+        help="Exclude adult titles (allowAdult: false)",
+    )
+    parser.add_argument(
+        "--player",
+        default=os.environ.get("ANI_PROXY_PLAYER", "mpv"),
+        help="Media player to launch (default: mpv)",
+    )
+    parser.add_argument(
+        "--url",
+        action="store_true",
+        help="Print the resolved stream URL instead of launching a media player",
+    )
+    return parser
 
-is_allanime=0
-for arg in "$@"; do
-    case "$arg" in
-        *api.allanime.day*|*allanime.day*)
-            is_allanime=1
-            break
-            ;;
-    esac
-done
 
-args=()
-for arg in "$@"; do
-    if [ "$is_allanime" -eq 1 ]; then
-        if [ "${ANI_PROXY_ALLOW_ADULT:-1}" -eq 1 ]; then
-            arg=${arg//'"allowAdult":false'/'"allowAdult":true'}
-        fi
-        case "$arg" in
-            *'"search":'*)
-                arg=$(printf '%s' "$arg" | sed -E 's/("search":\{[^}]*"query":")([^"]*)(")/\1\L\2\3/')
-                ;;
-        esac
-    fi
-    args+=("$arg")
-done
+def play_session(
+    api: AllAnimeClient,
+    show_id: str,
+    show_name: str,
+    episodes: list[str],
+    start_index: int,
+    *,
+    translation_type: str,
+    quality: str,
+    player: str,
+    print_url_only: bool,
+) -> str:
+    """Run playback loop; returns 'quit' or 'search'."""
+    idx = start_index
+    while 0 <= idx < len(episodes):
+        ep = episodes[idx]
+        print(f"Fetching sources for {show_name} - Episode {ep} ({translation_type})...", file=sys.stderr)
+        streams = api.get_streams(show_id, ep, translation_type=translation_type)
+        chosen = select_stream(streams, quality)
+        if not chosen:
+            print(f"Error: No playable streams found for episode {ep}.", file=sys.stderr)
+            return "quit"
 
-if [ "$is_allanime" -eq 1 ]; then
-    exec "$ANI_PROXY_REAL_CURL" -x "$ANI_PROXY_URL" "${args[@]}"
-else
-    exec "$ANI_PROXY_REAL_CURL" "${args[@]}"
-fi
-EOF
+        if print_url_only:
+            print(chosen["url"])
+            return "quit"
 
-    chmod +x "$TMP_BIN_DIR/curl"
+        save_history_entry(show_id, show_name, ep, translation_type)
+        title = f"{show_name} - Episode {ep} ({translation_type})"
+        launch_player(player, chosen["url"], title=title, referer=chosen.get("referer"))
 
-    ANI_PROXY_REAL_CURL="$real_curl" \
-    ANI_PROXY_URL="$proxy_url" \
-    ANI_PROXY_ALLOW_ADULT="$ALLOW_ADULT" \
-    PATH="$TMP_BIN_DIR:$PATH" \
-    ani-cli "${ANI_CLI_ARGS[@]}"
-}
+        actions: list[tuple[str, str]] = []
+        if idx + 1 < len(episodes):
+            actions.append(("next", f"Next episode ({episodes[idx + 1]})"))
+        actions.append(("replay", f"Replay episode {ep}"))
+        if idx - 1 >= 0:
+            actions.append(("prev", f"Previous episode ({episodes[idx - 1]})"))
+        actions.append(("select", "Select episode"))
+        actions.append(("search", "Search another anime"))
+        actions.append(("quit", "Quit"))
 
-main "$@"
+        picked = pick_option([label for _, label in actions], f"{show_name} (ep {ep})")
+        if picked is None:
+            return "quit"
+        action = actions[picked][0]
+        if action == "next":
+            idx += 1
+        elif action == "replay":
+            continue
+        elif action == "prev":
+            idx -= 1
+        elif action == "select":
+            ep_idx = pick_option([f"Episode {e}" for e in episodes], f"Select episode ({show_name})")
+            if ep_idx is None:
+                return "quit"
+            idx = ep_idx
+        elif action == "search":
+            return "search"
+        else:
+            return "quit"
+    return "quit"
+
+
+def main(argv: list[str] | None = None) -> int:
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.clear_cache:
+        cache_file = xdg_cache_file()
+        cache_file.unlink(missing_ok=True)
+        print(f"Cleared proxy cache: {cache_file}")
+        return 0
+
+    if args.delete_history:
+        history_file = xdg_history_file()
+        history_file.unlink(missing_ok=True)
+        print(f"Cleared watch history: {history_file}")
+        return 0
+
+    curl_bin = shutil.which("curl")
+    if not curl_bin:
+        print("Error: curl is required but was not found in PATH.", file=sys.stderr)
+        return 1
+
+    try:
+        proxy_url = resolve_proxy(
+            curl_bin,
+            custom_proxy=args.proxy,
+            direct=args.direct,
+            use_cache=not args.no_cache,
+            refresh=args.refresh,
+        )
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    curl = CurlClient(curl_bin, proxy_url=proxy_url)
+    api = AllAnimeClient(curl, allow_adult=not args.no_adult)
+    translation_type = "dub" if args.dub else "sub"
+
+    if args.continue_watching:
+        history = load_history()
+        if not history:
+            print("No watch history found.", file=sys.stderr)
+            return 1
+        labels = [
+            f"{h['name']}  [last: ep {h['episode']}, {h.get('mode', 'sub')}]"
+            for h in history
+        ]
+        chosen_idx = pick_option(labels, "Continue watching")
+        if chosen_idx is None:
+            return 0
+        entry = history[chosen_idx]
+        mode = entry.get("mode", translation_type)
+        episodes = api.list_episodes(entry["id"], translation_type=mode)
+        if not episodes:
+            print("Error: No episodes found for this show.", file=sys.stderr)
+            return 1
+        try:
+            start_idx = episodes.index(str(entry["episode"]))
+            if start_idx + 1 < len(episodes):
+                start_idx += 1
+        except ValueError:
+            start_idx = 0
+        play_session(
+            api,
+            entry["id"],
+            entry["name"],
+            episodes,
+            start_idx,
+            translation_type=mode,
+            quality=args.quality,
+            player=args.player,
+            print_url_only=args.url,
+        )
+        return 0
+
+    query_text = " ".join(args.query).strip()
+    requested_ep = args.episode
+
+    while True:
+        if not query_text:
+            try:
+                query_text = input("Search anime: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            if not query_text:
+                return 0
+
+        try:
+            shows = api.search(query_text, translation_type=translation_type)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error searching AllAnime: {exc}", file=sys.stderr)
+            return 1
+
+        if not shows:
+            print(f"No results found for '{query_text}' ({translation_type}).", file=sys.stderr)
+            return 1
+
+        labels = [f"{s['name']} ({s['episodes']} eps)" for s in shows]
+        show_idx = pick_option(labels, "Select anime")
+        if show_idx is None:
+            return 0
+        show = shows[show_idx]
+
+        try:
+            episodes = api.list_episodes(show["id"], translation_type=translation_type)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error fetching episodes: {exc}", file=sys.stderr)
+            return 1
+
+        if not episodes:
+            print(f"No {translation_type} episodes available for {show['name']}.", file=sys.stderr)
+            return 1
+
+        if requested_ep is not None:
+            if requested_ep not in episodes:
+                print(
+                    f"Error: Episode {requested_ep} not found (available: {episodes[0]}..{episodes[-1]}).",
+                    file=sys.stderr,
+                )
+                return 1
+            ep_idx = episodes.index(requested_ep)
+            requested_ep = None
+        else:
+            ep_idx = pick_option([f"Episode {e}" for e in episodes], f"Select episode ({show['name']})")
+            if ep_idx is None:
+                return 0
+
+        outcome = play_session(
+            api,
+            show["id"],
+            show["name"],
+            episodes,
+            ep_idx,
+            translation_type=translation_type,
+            quality=args.quality,
+            player=args.player,
+            print_url_only=args.url,
+        )
+        if outcome != "search":
+            return 0
+        query_text = ""
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
