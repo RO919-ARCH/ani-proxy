@@ -1,0 +1,9 @@
+# Temporary / cache files
+*.cache
+*.tmp
+*.log
+
+# Editor / OS
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+
+# File to cache the last working proxy
+CACHE_FILE="/tmp/ani-cli-proxy.cache"
+
+get_working_proxy() {
+    # Check if cached proxy is still working
+    if [ -f "$CACHE_FILE" ]; then
+        cached_proxy=$(cat "$CACHE_FILE")
+        if [ -n "$cached_proxy" ]; then
+            # Test cached proxy (timeout 3s)
+            res=$(curl --max-time 3 -x "http://$cached_proxy" -s -e "https://youtu-chan.com" -H "Content-Type: application/json" -X POST "https://api.allanime.day/api" --data '{"variables":{"showId":"ReooPAxPMsHM4KPMY","translationType":"sub","episodeString":"1"},"query":"query ($showId: String!, $translationType: VaildTranslationTypeEnumType!, $episodeString: String!) { episode( showId: $showId translationType: $translationType episodeString: $episodeString ) { episodeString sourceUrls }}"}' -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0" 2>/dev/null)
+            if echo "$res" | grep -qE '("tobeparsed"|"data")'; then
+                echo "$cached_proxy"
+                return 0
+            fi
+        fi
+    fi
+
+    # Fetch new proxy list from both Proxyscrape (all) and SOCKS-List GitHub (combined)
+    proxies=$( (curl -s "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=2000&country=all&ssl=yes&anonymity=all" | tr -d '\r' | head -n 50; curl -s "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/http.txt" | tr -d '\r' | head -n 80) | sort -u)
+    
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    
+    # Launch parallel checks
+    for proxy in $proxies; do
+        (
+            res=$(curl --max-time 4 -x "http://$proxy" -s -e "https://youtu-chan.com" -H "Content-Type: application/json" -X POST "https://api.allanime.day/api" --data '{"variables":{"showId":"ReooPAxPMsHM4KPMY","translationType":"sub","episodeString":"1"},"query":"query ($showId: String!, $translationType: VaildTranslationTypeEnumType!, $episodeString: String!) { episode( showId: $showId translationType: $translationType episodeString: $episodeString ) { episodeString sourceUrls }}"}' -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0" 2>/dev/null)
+            if echo "$res" | grep -qE '("tobeparsed"|"data")'; then
+                echo "$proxy" > "$tmp_dir/found"
+            fi
+        ) &
+    done
+    
+    local working_proxy=""
+    for i in $(seq 1 45); do
+        if [ -s "$tmp_dir/found" ]; then
+            working_proxy=$(cat "$tmp_dir/found")
+            break
+        fi
+        sleep 0.1
+    done
+    
+    # Terminate background jobs
+    kill $(jobs -p) 2>/dev/null
+    rm -rf "$tmp_dir"
+    
+    if [ -n "$working_proxy" ]; then
+        echo "$working_proxy" > "$CACHE_FILE"
+        echo "$working_proxy"
+        return 0
+    fi
+    
+    return 1
+}
+
+echo "Finding a working proxy to bypass AllAnime Captcha..."
+proxy=$(get_working_proxy)
+
+if [ -z "$proxy" ]; then
+    echo "Error: No working proxy found. Try again or check your internet connection."
+    exit 1
+fi
+
+echo "Using proxy: $proxy"
+
+# Create a temporary directory for our curl wrapper
+TMP_BIN_DIR=$(mktemp -d -t ani-proxy-XXXXXX)
+
+# Write the curl wrapper script
+cat <<EOF > "$TMP_BIN_DIR/curl"
+#!/bin/bash
+# Check if the request is going to the allanime API
+is_allanime=0
+case "\$*" in
+    *api.allanime.day*|*allanime.day*)
+        is_allanime=1
+        ;;
+esac
+
+args=()
+for arg in "\$@"; do
+    if [ "\$is_allanime" -eq 1 ]; then
+        # Replace allowAdult:false with allowAdult:true
+        arg=\${arg//'"allowAdult":false'/'"allowAdult":true'}
+        # Lowercase search query inside the search variables block
+        case "\$arg" in
+            *'"search":'* )
+                arg=\$(printf '%s' "\$arg" | sed -E 's/("search":\{[^}]*"query":")([^"]*)(")/\1\L\2\3/')
+                ;;
+        esac
+    fi
+    args+=("\$arg")
+done
+
+if [ "\$is_allanime" -eq 1 ]; then
+    exec /usr/bin/curl -x "http://$proxy" "\${args[@]}"
+else
+    exec /usr/bin/curl "\${args[@]}"
+fi
+EOF
+
+chmod +x "$TMP_BIN_DIR/curl"
+
+# Prepend the temporary directory to the PATH and run the original ani-cli
+PATH="$TMP_BIN_DIR:$PATH" ani-cli "$@"
+
+# Clean up the temporary directory
+rm -rf "$TMP_BIN_DIR"
