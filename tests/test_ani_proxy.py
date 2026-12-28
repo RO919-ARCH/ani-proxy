@@ -128,6 +128,22 @@ class TestAniProxy(unittest.TestCase):
         self.assertEqual(len(streams), 3)
         self.assertEqual(ani.select_stream(streams, "best")["url"], "https://cdn.example/ep1_1080.mp4")
 
+    def test_null_episode_and_graphql_errors(self):
+        class NullEpisodeCurl:
+            def graphql(self, query, variables, **kwargs):
+                return {"data": {"episode": None}}
+
+        client = ani.AllAnimeClient(NullEpisodeCurl())
+        self.assertEqual(client.get_streams("id1", "1180"), [])
+
+        class ErrorCurl:
+            def graphql(self, query, variables, **kwargs):
+                return {"data": {"episode": None}, "errors": [{"message": "Rate limited"}]}
+
+        err_client = ani.AllAnimeClient(ErrorCurl())
+        with self.assertRaisesRegex(RuntimeError, "Rate limited"):
+            err_client.get_streams("id1", "1180")
+
     def test_cli_flags_help_and_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = os.environ.copy()

@@ -368,10 +368,28 @@ def resolve_proxy(
     return proxy_url
 
 
+def _dig(obj: Any, *keys: str) -> Any:
+    """Safely traverse nested dicts, returning None if any step is missing or None."""
+    cur = obj
+    for key in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
+
+
 class AllAnimeClient:
     def __init__(self, curl: CurlClient, *, allow_adult: bool = True):
         self.curl = curl
         self.allow_adult = allow_adult
+
+    @staticmethod
+    def _graphql_error_msg(payload: dict[str, Any]) -> str | None:
+        errors = payload.get("errors")
+        if isinstance(errors, list) and errors:
+            msgs = [str(e.get("message") or e) if isinstance(e, dict) else str(e) for e in errors]
+            return "; ".join(msgs)
+        return None
 
     def search(self, query: str, translation_type: str = "sub") -> list[dict[str, Any]]:
         payload = self.curl.graphql(
@@ -388,9 +406,15 @@ class AllAnimeClient:
                 "countryOrigin": "ALL",
             },
         )
-        edges = payload.get("data", {}).get("shows", {}).get("edges") or []
+        edges = _dig(payload, "data", "shows", "edges") or _dig(payload, "shows", "edges") or []
+        if not edges:
+            err = self._graphql_error_msg(payload)
+            if err:
+                raise RuntimeError(err)
         results: list[dict[str, Any]] = []
         for edge in edges:
+            if not isinstance(edge, dict):
+                continue
             avail = (edge.get("availableEpisodes") or {}).get(translation_type, 0)
             if avail and int(avail) > 0:
                 results.append(
@@ -405,12 +429,14 @@ class AllAnimeClient:
     def list_episodes(self, show_id: str, translation_type: str = "sub") -> list[str]:
         payload = self.curl.graphql(EPISODES_QUERY, {"showId": show_id})
         detail = (
-            payload.get("data", {})
-            .get("show", {})
-            .get("availableEpisodesDetail", {})
-            .get(translation_type)
+            _dig(payload, "data", "show", "availableEpisodesDetail", translation_type)
+            or _dig(payload, "show", "availableEpisodesDetail", translation_type)
             or []
         )
+        if not detail:
+            err = self._graphql_error_msg(payload)
+            if err:
+                raise RuntimeError(err)
         return sorted((str(ep) for ep in detail), key=episode_sort_key)
 
     def get_streams(
@@ -428,8 +454,14 @@ class AllAnimeClient:
             },
         )
         source_urls = (
-            payload.get("data", {}).get("episode", {}).get("sourceUrls") or []
+            _dig(payload, "data", "episode", "sourceUrls")
+            or _dig(payload, "episode", "sourceUrls")
+            or []
         )
+        if not source_urls:
+            err = self._graphql_error_msg(payload)
+            if err:
+                raise RuntimeError(err)
         streams: list[dict[str, str]] = []
         seen: set[str] = set()
 
@@ -660,19 +692,24 @@ def play_session(
     while 0 <= idx < len(episodes):
         ep = episodes[idx]
         print(f"Fetching sources for {show_name} - Episode {ep} ({translation_type})...", file=sys.stderr)
-        streams = api.get_streams(show_id, ep, translation_type=translation_type)
+        try:
+            streams = api.get_streams(show_id, ep, translation_type=translation_type)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error fetching sources for episode {ep}: {exc}", file=sys.stderr)
+            streams = []
         chosen = select_stream(streams, quality)
         if not chosen:
             print(f"Error: No playable streams found for episode {ep}.", file=sys.stderr)
-            return "quit"
+            if print_url_only:
+                return "quit"
+        else:
+            if print_url_only:
+                print(chosen["url"])
+                return "quit"
 
-        if print_url_only:
-            print(chosen["url"])
-            return "quit"
-
-        save_history_entry(show_id, show_name, ep, translation_type)
-        title = f"{show_name} - Episode {ep} ({translation_type})"
-        launch_player(player, chosen["url"], title=title, referer=chosen.get("referer"))
+            save_history_entry(show_id, show_name, ep, translation_type)
+            title = f"{show_name} - Episode {ep} ({translation_type})"
+            launch_player(player, chosen["url"], title=title, referer=chosen.get("referer"))
 
         actions: list[tuple[str, str]] = []
         if idx + 1 < len(episodes):
